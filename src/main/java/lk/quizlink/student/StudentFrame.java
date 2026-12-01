@@ -31,6 +31,7 @@ import javax.swing.table.DefaultTableModel;
 import lk.quizlink.common.model.LeaderboardEntry;
 import lk.quizlink.common.model.Participant;
 import lk.quizlink.common.model.QuestionView;
+import lk.quizlink.common.protocol.ProtocolConstants;
 
 /** Student Swing shell; network work is delegated to {@link StudentClientController}. */
 public final class StudentFrame extends JFrame implements StudentClientView {
@@ -53,10 +54,14 @@ public final class StudentFrame extends JFrame implements StudentClientView {
     private final CardLayout cards = new CardLayout();
     private final JPanel cardPanel = new JPanel(cards);
     private final JTextField serverHostField = new JTextField("localhost", 18);
+    private final JTextField serverPortField = new JTextField(
+            Integer.toString(ProtocolConstants.TCP_PORT), 6);
     private final JTextField roomCodeField = new JTextField(18);
     private final JTextField displayNameField = new JTextField(18);
+    private final JButton discoverServerButton = createSecondaryButton("Discover server");
     private final JButton joinButton = createPrimaryButton("Join room");
     private final JLabel joinErrorLabel = new JLabel(" ");
+    private final JLabel discoveryStatusLabel = new JLabel(" ");
     private final JLabel lobbyRoomLabel = new JLabel();
     private final JLabel lobbyNameLabel = new JLabel();
     private final JLabel lobbyStatusLabel = new JLabel("Connected - waiting for the host");
@@ -71,13 +76,15 @@ public final class StudentFrame extends JFrame implements StudentClientView {
     private final JButton submitAnswerButton = createPrimaryButton("Submit answer");
     private final JLabel resultsTitleLabel = new JLabel("Final leaderboard");
     private final JButton joinAnotherRoomButton = createPrimaryButton("Join another room");
-    private BiConsumer<String, StudentJoinRequest> joinHandler =
-            (host, request) -> showConnectionError("Student client is not configured");
+    private StudentJoinEndpointHandler joinEndpointHandler =
+            (host, port, request) -> showConnectionError("Student client is not configured");
     private BiConsumer<String, Integer> answerHandler =
             (questionId, optionIndex) -> showConnectionError("Student client is not configured");
     private String displayedQuestionId;
     private int selectedOptionIndex = -1;
     private Runnable leaveHandler = this::showJoinScreen;
+    private Runnable discoveryHandler =
+            () -> showDiscoveryError("Server discovery is not configured");
 
     public StudentFrame() {
         super("QuizLink Student");
@@ -87,6 +94,7 @@ public final class StudentFrame extends JFrame implements StudentClientView {
         setLocationByPlatform(true);
         cardPanel.setBackground(BACKGROUND);
         configureTextField(serverHostField, "Example: 192.168.1.10 or localhost");
+        configureTextField(serverPortField, "TCP port, normally 5000");
         configureTextField(roomCodeField, "Six-character room code");
         configureTextField(displayNameField, "Name shown to other students");
         configureAccessibility();
@@ -101,6 +109,7 @@ public final class StudentFrame extends JFrame implements StudentClientView {
         cardPanel.add(createResultsPanel(), RESULTS_CARD);
         joinAnotherRoomButton.addActionListener(event -> showJoinScreen());
         serverHostField.addActionListener(event -> joinFromForm());
+        serverPortField.addActionListener(event -> joinFromForm());
         roomCodeField.addActionListener(event -> joinFromForm());
         displayNameField.addActionListener(event -> joinFromForm());
         add(cardPanel);
@@ -119,7 +128,22 @@ public final class StudentFrame extends JFrame implements StudentClientView {
         if (joinHandler == null) {
             throw new IllegalArgumentException("joinHandler is required");
         }
-        this.joinHandler = joinHandler;
+        this.joinEndpointHandler = (host, port, request) -> joinHandler.accept(host, request);
+    }
+
+    /** Lets the controller use the TCP port returned by server discovery. */
+    public void setJoinEndpointHandler(StudentJoinEndpointHandler joinEndpointHandler) {
+        if (joinEndpointHandler == null) {
+            throw new IllegalArgumentException("joinEndpointHandler is required");
+        }
+        this.joinEndpointHandler = joinEndpointHandler;
+    }
+
+    public void setDiscoveryHandler(Runnable discoveryHandler) {
+        if (discoveryHandler == null) {
+            throw new IllegalArgumentException("discoveryHandler is required");
+        }
+        this.discoveryHandler = discoveryHandler;
     }
 
     @Override
@@ -143,6 +167,36 @@ public final class StudentFrame extends JFrame implements StudentClientView {
         joinButton.setEnabled(false);
         joinErrorLabel.setForeground(MUTED_TEXT);
         joinErrorLabel.setText("Connecting to the QuizLink server...");
+    }
+
+    @Override
+    public void showDiscovering() {
+        discoverServerButton.setEnabled(false);
+        discoveryStatusLabel.setForeground(MUTED_TEXT);
+        discoveryStatusLabel.setText("Searching your local network for a QuizLink server...");
+    }
+
+    @Override
+    public void showDiscoveredServer(String serverHost, int serverPort) {
+        serverHostField.setText(serverHost);
+        serverPortField.setText(Integer.toString(serverPort));
+        discoverServerButton.setEnabled(true);
+        discoveryStatusLabel.setForeground(SUCCESS);
+        discoveryStatusLabel.setText("Server found at " + serverHost + ":" + serverPort + ".");
+    }
+
+    @Override
+    public void showNoServerDiscovered() {
+        discoverServerButton.setEnabled(true);
+        discoveryStatusLabel.setForeground(MUTED_TEXT);
+        discoveryStatusLabel.setText("No server found. Enter the server address manually.");
+    }
+
+    @Override
+    public void showDiscoveryError(String message) {
+        discoverServerButton.setEnabled(true);
+        discoveryStatusLabel.setForeground(ERROR);
+        discoveryStatusLabel.setText(message);
     }
 
     /** Shows the waiting state after the server confirms the join. */
@@ -266,17 +320,24 @@ public final class StudentFrame extends JFrame implements StudentClientView {
         constraints.fill = GridBagConstraints.HORIZONTAL;
 
         addFormRow(form, constraints, 0, "Server address", serverHostField);
-        addFormRow(form, constraints, 1, "Room code", roomCodeField);
-        addFormRow(form, constraints, 2, "Display name", displayNameField);
+        addFormRow(form, constraints, 1, "TCP port", serverPortField);
+        addFormRow(form, constraints, 2, "Room code", roomCodeField);
+        addFormRow(form, constraints, 3, "Display name", displayNameField);
 
         joinButton.addActionListener(event -> joinFromForm());
         constraints.gridx = 1;
-        constraints.gridy = 3;
+        constraints.gridy = 4;
+        discoverServerButton.addActionListener(event -> discoveryHandler.run());
+        form.add(discoverServerButton, constraints);
+        constraints.gridy = 5;
         form.add(joinButton, constraints);
 
         joinErrorLabel.setForeground(ERROR);
-        constraints.gridy = 4;
+        constraints.gridy = 6;
         form.add(joinErrorLabel, constraints);
+        discoveryStatusLabel.setForeground(MUTED_TEXT);
+        constraints.gridy = 7;
+        form.add(discoveryStatusLabel, constraints);
 
         panel.add(createHeader(new JLabel("Join a QuizLink room"),
                 "Enter the details shared by your quiz host."), BorderLayout.NORTH);
@@ -483,11 +544,15 @@ public final class StudentFrame extends JFrame implements StudentClientView {
     /** Adds keyboard shortcuts and screen-reader descriptions for common student actions. */
     private void configureAccessibility() {
         serverHostField.getAccessibleContext().setAccessibleName("Server address");
+        serverPortField.getAccessibleContext().setAccessibleName("TCP server port");
         roomCodeField.getAccessibleContext().setAccessibleName("Room code");
         displayNameField.getAccessibleContext().setAccessibleName("Display name");
         joinButton.setMnemonic('J');
         joinButton.getAccessibleContext().setAccessibleDescription(
                 "Connect to the specified QuizLink room.");
+        discoverServerButton.setMnemonic('D');
+        discoverServerButton.getAccessibleContext().setAccessibleDescription(
+                "Search the local network for a QuizLink server.");
         submitAnswerButton.setMnemonic('S');
         submitAnswerButton.getAccessibleContext().setAccessibleDescription(
                 "Submit the selected answer to the quiz server.");
@@ -527,9 +592,13 @@ public final class StudentFrame extends JFrame implements StudentClientView {
             if (serverHost.isBlank()) {
                 throw new IllegalArgumentException("server address is required");
             }
+            int serverPort = Integer.parseInt(serverPortField.getText().trim());
+            if (serverPort < 1 || serverPort > 65_535) {
+                throw new IllegalArgumentException("server port must be between 1 and 65535");
+            }
             StudentJoinRequest request = new StudentJoinRequest(roomCodeField.getText(), displayNameField.getText());
             joinErrorLabel.setText(" ");
-            joinHandler.accept(serverHost, request);
+            joinEndpointHandler.join(serverHost, serverPort, request);
         } catch (IllegalArgumentException exception) {
             showConnectionError(exception.getMessage());
         }

@@ -4,11 +4,11 @@ A Java desktop quiz platform for computers on the same LAN. A host manages quizz
 
 ## Current status
 
-The shared foundation is in place and the student client is implemented as an incremental feature branch. It provides a Swing join form, manual server-host entry, lobby participant list, question display, answer submission, leaderboard display, leaving a room and returning to the join form after final results. It uses a blocking TCP `Socket` on background threads and the shared JSON message protocol.
+The shared foundation is in place and the student client is implemented as an incremental feature branch. It provides a Swing join form, UDP server discovery with manual host/port fallback, lobby participant list, question display, answer submission, leaderboard display, leaving a room and returning to the join form after final results. It uses a blocking TCP `Socket` on background threads and the shared JSON message protocol.
 
 The quiz engine (`lk.quizlink.quiz`) is implemented: it runs sessions, timed questions, answer validation, scoring and leaderboards on its own worker and timer threads, ready for the NIO server to call. See [the quiz engine guide](docs/QUIZ_ENGINE.md).
 
-The central NIO server, UDP discovery and authoritative lobby management remain separate team modules. Until those modules are integrated, the student application can be launched and tested against a compatible server but does not constitute a complete standalone quiz system.
+The central NIO server, UDP discovery, lobby management, quiz engine and host features are implemented as separate team modules. The remaining project-level task is wiring their handlers together for one live host-to-student quiz workflow; until then, the applications can be launched and tested independently but do not constitute a complete standalone quiz system.
 
 ## Technology
 
@@ -42,9 +42,9 @@ To demonstrate the quiz engine on its own (simulated students answering concurre
 mvn compile exec:java -Dexec.mainClass=lk.quizlink.quiz.QuizEngineDemo
 ```
 
-The server and host launchers remain module placeholders until their owners complete them. The student launcher opens the working Swing client and requires a graphical desktop.
+The launchers start their respective modules. The student launcher opens the working Swing client and requires a graphical desktop.
 
-To join a running compatible server, enter its LAN IP address (or `localhost` when it runs on the same computer), the six-character room code and a display name. The client connects to TCP port `5000` by default. It keeps network reads and writes off Swing's Event Dispatch Thread, validates room-scoped events against the joined room code, and only displays question data as `QuestionView` so the correct answer is never sent to students.
+To join a running compatible server, either select **Discover server** or enter its LAN IP address (or `localhost` when it runs on the same computer), TCP port, six-character room code and display name. Discovery runs outside Swing's Event Dispatch Thread and fills the address and advertised TCP port when a valid UDP response arrives; manual entry remains available if no server responds. The client validates room-scoped events against the joined room code and only displays question data as `QuestionView` so the correct answer is never sent to students.
 
 ## Package ownership
 

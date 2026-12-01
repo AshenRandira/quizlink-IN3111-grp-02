@@ -10,6 +10,22 @@ import lk.quizlink.common.model.QuestionView;
 public interface StudentClientView {
     void showConnecting();
 
+    /** Shows that UDP discovery is running away from Swing's Event Dispatch Thread. */
+    default void showDiscovering() {
+    }
+
+    /** Supplies a validated TCP endpoint returned by UDP server discovery. */
+    default void showDiscoveredServer(String serverHost, int serverPort) {
+    }
+
+    /** Explains that discovery timed out while keeping manual entry available. */
+    default void showNoServerDiscovered() {
+    }
+
+    /** Shows a discovery-specific error without treating it as a failed TCP join. */
+    default void showDiscoveryError(String message) {
+    }
+
     void showLobbyScreen(StudentJoinRequest request);
 
     void showParticipants(List<Participant> participants);

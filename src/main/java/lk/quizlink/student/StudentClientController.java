@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.lang.reflect.Type;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,6 +23,8 @@ import lk.quizlink.common.model.QuestionView;
 import lk.quizlink.common.protocol.Message;
 import lk.quizlink.common.protocol.MessageType;
 import lk.quizlink.common.protocol.ProtocolConstants;
+import lk.quizlink.discovery.DiscoveryResult;
+import lk.quizlink.discovery.UdpDiscoveryClient;
 
 /** Coordinates background network operations with the student Swing view. */
 public final class StudentClientController implements AutoCloseable {
@@ -34,6 +37,7 @@ public final class StudentClientController implements AutoCloseable {
     private final StudentClientView view;
     private final int serverPort;
     private final Consumer<Runnable> uiDispatcher;
+    private final DiscoveryOperation discoveryOperation;
     private final ExecutorService networkExecutor;
     private final ExecutorService outgoingExecutor;
     private final Map<String, String> pendingAnswers = new ConcurrentHashMap<>();
@@ -43,17 +47,31 @@ public final class StudentClientController implements AutoCloseable {
     private volatile boolean closed;
 
     public StudentClientController(StudentClientView view) {
-        this(view, ProtocolConstants.TCP_PORT, SwingUtilities::invokeLater);
+        this(view, ProtocolConstants.TCP_PORT, SwingUtilities::invokeLater,
+                new UdpDiscoveryClient()::discover);
     }
 
     StudentClientController(StudentClientView view, int serverPort,
                             Consumer<Runnable> uiDispatcher) {
+        this(view, serverPort, uiDispatcher, new UdpDiscoveryClient()::discover);
+    }
+
+    StudentClientController(StudentClientView view, int serverPort,
+                            Consumer<Runnable> uiDispatcher,
+                            DiscoveryOperation discoveryOperation) {
         if (view == null) {
             throw new IllegalArgumentException("view is required");
+        }
+        if (serverPort < 1 || serverPort > 65_535) {
+            throw new IllegalArgumentException("serverPort must be between 1 and 65535");
+        }
+        if (uiDispatcher == null || discoveryOperation == null) {
+            throw new IllegalArgumentException("uiDispatcher and discoveryOperation are required");
         }
         this.view = view;
         this.serverPort = serverPort;
         this.uiDispatcher = uiDispatcher;
+        this.discoveryOperation = discoveryOperation;
         this.networkExecutor = Executors.newSingleThreadExecutor(task -> {
             Thread thread = new Thread(task, "quizlink-student-network");
             thread.setDaemon(true);
@@ -68,15 +86,45 @@ public final class StudentClientController implements AutoCloseable {
 
     /** Connects and sends JOIN_ROOM without blocking Swing's Event Dispatch Thread. */
     public void connectAndJoin(String serverHost, StudentJoinRequest request) {
-        dispatch(view::showConnecting);
-        networkExecutor.submit(() -> performJoin(serverHost, request));
+        connectAndJoin(serverHost, serverPort, request);
     }
 
-    private void performJoin(String serverHost, StudentJoinRequest request) {
+    /** Connects to the selected TCP endpoint and sends JOIN_ROOM off the Swing thread. */
+    public void connectAndJoin(String serverHost, int selectedServerPort, StudentJoinRequest request) {
+        if (selectedServerPort < 1 || selectedServerPort > 65_535) {
+            dispatch(() -> view.showConnectionError("server port must be between 1 and 65535"));
+            return;
+        }
+        dispatch(view::showConnecting);
+        networkExecutor.submit(() -> performJoin(serverHost, selectedServerPort, request));
+    }
+
+    /** Performs one UDP discovery attempt without blocking the Swing Event Dispatch Thread. */
+    public void discoverServer() {
+        dispatch(view::showDiscovering);
+        networkExecutor.submit(() -> {
+            try {
+                Optional<DiscoveryResult> result = discoveryOperation.discover();
+                if (closed) {
+                    return;
+                }
+                dispatch(() -> result.ifPresentOrElse(
+                        endpoint -> view.showDiscoveredServer(
+                                endpoint.serverAddress().getHostAddress(), endpoint.tcpPort()),
+                        view::showNoServerDiscovered));
+            } catch (IOException | RuntimeException exception) {
+                if (!closed) {
+                    dispatch(() -> view.showDiscoveryError(readableDiscoveryMessage(exception)));
+                }
+            }
+        });
+    }
+
+    private void performJoin(String serverHost, int selectedServerPort, StudentJoinRequest request) {
         StudentTcpClient connectedClient = null;
         try {
             closeCurrentClient();
-            connectedClient = StudentTcpClient.connect(serverHost, serverPort);
+            connectedClient = StudentTcpClient.connect(serverHost, selectedServerPort);
             client = connectedClient;
 
             String requestId = UUID.randomUUID().toString();
@@ -327,6 +375,12 @@ public final class StudentClientController implements AutoCloseable {
                 ? "Unable to connect to the QuizLink server" : message;
     }
 
+    private static String readableDiscoveryMessage(Exception exception) {
+        String message = exception.getMessage();
+        return message == null || message.isBlank()
+                ? "Unable to search for a QuizLink server" : message;
+    }
+
     private void dispatch(Runnable action) {
         uiDispatcher.accept(action);
     }
@@ -367,5 +421,10 @@ public final class StudentClientController implements AutoCloseable {
         intentionallyDisconnectedClients.clear();
         networkExecutor.shutdownNow();
         outgoingExecutor.shutdownNow();
+    }
+
+    @FunctionalInterface
+    interface DiscoveryOperation {
+        Optional<DiscoveryResult> discover() throws IOException;
     }
 }
