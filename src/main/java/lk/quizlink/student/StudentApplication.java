@@ -11,7 +11,8 @@ public final class StudentApplication {
         SwingUtilities.invokeLater(() -> {
             StudentFrame frame = new StudentFrame();
             StudentClientController controller = new StudentClientController(frame);
-            frame.setJoinHandler(controller::connectAndJoin);
+            frame.setJoinEndpointHandler(controller::connectAndJoin);
+            frame.setDiscoveryHandler(controller::discoverServer);
             frame.setLeaveHandler(controller::leaveRoom);
             frame.addWindowListener(new WindowAdapter() {
                 @Override

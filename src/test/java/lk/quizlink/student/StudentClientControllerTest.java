@@ -2,14 +2,17 @@ package lk.quizlink.student;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import java.io.IOException;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.ServerSocket;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -19,6 +22,7 @@ import lk.quizlink.common.model.QuestionView;
 import lk.quizlink.common.protocol.Message;
 import lk.quizlink.common.protocol.MessageCodec;
 import lk.quizlink.common.protocol.MessageType;
+import lk.quizlink.discovery.DiscoveryResult;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -26,6 +30,49 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StudentClientControllerTest {
+
+    @Test
+    void discoversServerAndPassesAdvertisedEndpointToView() throws Exception {
+        TestView view = new TestView(0);
+        DiscoveryResult endpoint = new DiscoveryResult(InetAddress.getByName("192.0.2.10"), 6123);
+
+        try (StudentClientController controller = new StudentClientController(
+                view, 5000, Runnable::run, () -> Optional.of(endpoint))) {
+            controller.discoverServer();
+
+            assertTrue(view.discoveryCompleted.await(3, TimeUnit.SECONDS));
+            assertEquals("192.0.2.10", view.discoveredHost);
+            assertEquals(6123, view.discoveredPort);
+        }
+    }
+
+    @Test
+    void explainsWhenNoServerIsDiscovered() throws Exception {
+        TestView view = new TestView(0);
+
+        try (StudentClientController controller = new StudentClientController(
+                view, 5000, Runnable::run, Optional::<DiscoveryResult>empty)) {
+            controller.discoverServer();
+
+            assertTrue(view.noServerDiscovered.await(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void reportsDiscoveryNetworkFailureWithoutChangingJoinState() throws Exception {
+        TestView view = new TestView(0);
+
+        try (StudentClientController controller = new StudentClientController(
+                view, 5000, Runnable::run, () -> {
+                    throw new IOException("Discovery network is unavailable");
+                })) {
+            controller.discoverServer();
+
+            assertTrue(view.discoveryErrorShown.await(3, TimeUnit.SECONDS));
+            assertEquals("Discovery network is unavailable", view.discoveryError);
+            assertNull(view.errorMessage);
+        }
+    }
     @Test
     void routesJoinedQuestionAndFinalLeaderboardEvents() throws Exception {
         TestView view = new TestView(3);
@@ -454,6 +501,9 @@ class StudentClientControllerTest {
         private final CountDownLatch participantsShown = new CountDownLatch(1);
         private final CountDownLatch returnedToJoin = new CountDownLatch(1);
         private final CountDownLatch connectionErrorShown = new CountDownLatch(1);
+        private final CountDownLatch discoveryCompleted = new CountDownLatch(1);
+        private final CountDownLatch noServerDiscovered = new CountDownLatch(1);
+        private final CountDownLatch discoveryErrorShown = new CountDownLatch(1);
         private StudentJoinRequest joinedRequest;
         private QuestionView question;
         private int questionNumber;
@@ -465,6 +515,9 @@ class StudentClientControllerTest {
         private String answerReason;
         private String errorMessage;
         private List<Participant> participants;
+        private String discoveredHost;
+        private int discoveredPort;
+        private String discoveryError;
 
         private TestView(int expectedEvents) {
             completed = new CountDownLatch(expectedEvents);
@@ -472,6 +525,28 @@ class StudentClientControllerTest {
 
         @Override
         public void showConnecting() {
+        }
+
+        @Override
+        public void showDiscovering() {
+        }
+
+        @Override
+        public void showDiscoveredServer(String serverHost, int serverPort) {
+            discoveredHost = serverHost;
+            discoveredPort = serverPort;
+            discoveryCompleted.countDown();
+        }
+
+        @Override
+        public void showNoServerDiscovered() {
+            noServerDiscovered.countDown();
+        }
+
+        @Override
+        public void showDiscoveryError(String message) {
+            discoveryError = message;
+            discoveryErrorShown.countDown();
         }
 
         @Override
