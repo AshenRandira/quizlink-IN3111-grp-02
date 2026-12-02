@@ -70,6 +70,64 @@ public final class MulticastInterfaces {
         return List.copyOf(result);
     }
 
+    /**
+     * A network interface paired with a human-readable label for combo boxes, for example
+     * {@code "Wi-Fi (192.168.1.23)"}. {@link #toString()} returns the label so a Swing
+     * {@code JComboBox} can show it directly.
+     *
+     * @param networkInterface the interface to join or send on
+     * @param label            display name plus first IPv4 address
+     */
+    public record InterfaceOption(NetworkInterface networkInterface, String label) {
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
+
+    /**
+     * Lists {@link #listUsableInterfaces()} as labelled options, with the
+     * {@link #defaultInterface()} first so a combo box selects it by default.
+     * Enumerating interfaces can take a moment on Windows: call this off the Swing EDT.
+     */
+    public static List<InterfaceOption> usableInterfaceOptions() {
+        NetworkInterface preferred = defaultInterface();
+        List<InterfaceOption> options = new ArrayList<>();
+        for (NetworkInterface netIf : listUsableInterfaces()) {
+            InterfaceOption option = new InterfaceOption(netIf, describe(netIf));
+            if (netIf.equals(preferred)) {
+                options.add(0, option);
+            } else {
+                options.add(option);
+            }
+        }
+        return List.copyOf(options);
+    }
+
+    /** Label for an interface: its display name and first IPv4 address. */
+    public static String describe(NetworkInterface netIf) {
+        if (netIf == null) {
+            return label(null, null);
+        }
+        String ipv4 = null;
+        Enumeration<InetAddress> addresses = netIf.getInetAddresses();
+        while (addresses.hasMoreElements()) {
+            InetAddress address = addresses.nextElement();
+            if (address instanceof Inet4Address) {
+                ipv4 = address.getHostAddress();
+                break;
+            }
+        }
+        String name = netIf.getDisplayName() != null ? netIf.getDisplayName() : netIf.getName();
+        return label(name, ipv4);
+    }
+
+    /** Pure formatting rule behind {@link #describe(NetworkInterface)}. */
+    static String label(String displayName, String ipv4) {
+        String name = displayName == null || displayName.isBlank() ? "System default" : displayName.trim();
+        return ipv4 == null || ipv4.isBlank() ? name : name + " (" + ipv4 + ")";
+    }
+
     private static boolean isUsable(NetworkInterface netIf) {
         try {
             return netIf.isUp() && hasIpv4Address(netIf) && (netIf.supportsMulticast() || netIf.isLoopback());

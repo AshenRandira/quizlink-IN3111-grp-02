@@ -10,11 +10,13 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -74,6 +76,31 @@ class MockHostGatewayTest {
                     () -> gateway.endQuiz(roomCode).get(1, TimeUnit.SECONDS));
             assertInstanceOf(HostException.class, doubleEndEx.getCause());
             assertEquals("ALREADY_ENDED", ((HostException) doubleEndEx.getCause()).getCode());
+        }
+    }
+
+    @Test
+    void startEmitsQuestionWithoutAnswerKeyAndEndEmitsQuizEnded() throws Exception {
+        LinkedBlockingQueue<Message> events = new LinkedBlockingQueue<>();
+        try (MockHostGateway gateway = new MockHostGateway()) {
+            gateway.setEventListener(events::add);
+            String roomCode = gateway.createRoom(sampleQuiz()).get(1, TimeUnit.SECONDS);
+            assertEquals(MessageType.PARTICIPANTS_UPDATED, events.poll(1, TimeUnit.SECONDS).type());
+
+            gateway.startQuiz(roomCode).get(1, TimeUnit.SECONDS);
+            Message question = events.poll(1, TimeUnit.SECONDS);
+            assertNotNull(question);
+            assertEquals(MessageType.QUESTION, question.type());
+            assertEquals("Question 1/1: What is TCP?",
+                    HostEvents.formatQuestion(HostEvents.parseQuestion(question)));
+            assertFalse(question.payload().toString().contains("correctOptionIndex"));
+
+            gateway.endQuiz(roomCode).get(1, TimeUnit.SECONDS);
+            Message ended = events.poll(1, TimeUnit.SECONDS);
+            assertNotNull(ended);
+            HostEvents.Standings standings = HostEvents.parseStandings(ended);
+            assertTrue(standings.isFinal());
+            assertEquals(roomCode, standings.roomCode());
         }
     }
 
