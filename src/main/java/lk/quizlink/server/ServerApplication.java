@@ -7,37 +7,48 @@ import java.io.IOException;
 /**
  * Starts the central QuizLink server (Member 2).
  *
- * Usage: ServerApplication [port]   (default: ProtocolConstants.TCP_PORT = 5000)
- *
- * The other modules plug in here later by registering handlers on the router, for example:
- *   router.register(MessageType.JOIN_ROOM, lobbyService::handleJoin);
- * Until then, their message types get a "not available yet" ERROR reply.
+ * Usage: ServerApplication [tcpPort] [discoveryPort]
+ *   defaults: tcpPort = ProtocolConstants.TCP_PORT (5000),
+ *             discoveryPort = ProtocolConstants.DISCOVERY_PORT (5001)
  */
 public final class ServerApplication {
     public static void main(String[] args) {
-        int port = ProtocolConstants.TCP_PORT;
+        int tcpPort = ProtocolConstants.TCP_PORT;
+        int discoveryPort = ProtocolConstants.DISCOVERY_PORT;
+
         if (args.length > 0) {
-            try {
-                port = Integer.parseInt(args[0]);
-            } catch (NumberFormatException e) {
-                System.err.println("Invalid port '" + args[0] + "'. Usage: ServerApplication [port]");
-                System.exit(1);
-            }
+            tcpPort = parsePort(args[0], "tcpPort");
+        }
+        if (args.length > 1) {
+            discoveryPort = parsePort(args[1], "discoveryPort");
         }
 
-        MessageRouter router = new MessageRouter();
-        NioServer server = new NioServer(port, router);
-
+        QuizLinkServer server = new QuizLinkServer(tcpPort, discoveryPort);
         try {
             server.open();
         } catch (IOException e) {
-            System.err.println("Could not start server on port " + port + ": " + e.getMessage());
+            System.err.println("Could not start server on port " + tcpPort + ": " + e.getMessage());
+            server.close();
             System.exit(1);
         }
 
-        // Ctrl+C asks the loop to stop so connections are closed cleanly.
-        Runtime.getRuntime().addShutdownHook(new Thread(server::stop));
+        // Ctrl+C stops UDP discovery, closes client connections, and shuts down quiz workers.
+        Runtime.getRuntime().addShutdownHook(new Thread(server::close, "quizlink-server-shutdown"));
 
         server.run(); // blocks here until stop()
+    }
+
+    private static int parsePort(String raw, String name) {
+        try {
+            int port = Integer.parseInt(raw);
+            if (port < 1 || port > 65_535) {
+                throw new IllegalArgumentException("Port out of range");
+            }
+            return port;
+        } catch (IllegalArgumentException e) {
+            System.err.println("Invalid " + name + " '" + raw + "'. Usage: ServerApplication [tcpPort] [discoveryPort]");
+            System.exit(1);
+            return -1;
+        }
     }
 }
