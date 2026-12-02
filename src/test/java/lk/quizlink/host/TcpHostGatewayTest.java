@@ -25,7 +25,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -274,5 +276,97 @@ class TcpHostGatewayTest {
     void connectingToClosedPortFailsCleanly() {
         int closedPort = 50949;
         assertThrows(IOException.class, () -> new TcpHostGateway("127.0.0.1", closedPort, 1000, 500));
+    }
+
+    // ---------------------------------------------------------------- strict CREATE_ROOM replies
+
+    /** Runs createRoom against a fake server that answers the request with {@code replyFor}. */
+    private CompletableFuture<String> createRoomAnsweredWith(TcpHostGateway gateway,
+                                                             Function<Message, Message> replyFor,
+                                                             CompletableFuture<Void> serverDone) {
+        CompletableFuture.runAsync(() -> {
+            try {
+                acceptClient();
+                Message request = CODEC.decode(serverIn.readLine());
+                sendToClient(replyFor.apply(request));
+                serverDone.complete(null);
+            } catch (Exception e) {
+                serverDone.completeExceptionally(e);
+            }
+        });
+        return gateway.createRoom(sampleQuiz());
+    }
+
+    private static JsonObject roomCodePayload(String roomCode) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("roomCode", roomCode);
+        return payload;
+    }
+
+    private void assertInvalidReply(Function<Message, Message> replyFor) throws Exception {
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        try (TcpHostGateway gateway = new TcpHostGateway("127.0.0.1", port)) {
+            CompletableFuture<String> future = createRoomAnsweredWith(gateway, replyFor, serverDone);
+            ExecutionException ex = assertThrows(ExecutionException.class, () -> future.get(3, TimeUnit.SECONDS));
+            HostException hostException = assertInstanceOf(HostException.class, ex.getCause());
+            assertEquals(TcpHostGateway.INVALID_REPLY, hostException.getCode());
+            serverDone.get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void createRoomRejectsCorrelatedReplyOfWrongType() throws Exception {
+        // A PONG that even carries a roomCode is still not a ROOM_CREATED.
+        assertInvalidReply(request -> Message.of(MessageType.PONG, request.requestId(), roomCodePayload("AB12CD")));
+    }
+
+    @Test
+    void createRoomRejectsMissingRoomCode() throws Exception {
+        assertInvalidReply(request -> Message.of(MessageType.ROOM_CREATED, request.requestId(), new JsonObject()));
+    }
+
+    @Test
+    void createRoomRejectsBlankRoomCode() throws Exception {
+        assertInvalidReply(request -> Message.of(MessageType.ROOM_CREATED, request.requestId(), roomCodePayload("   ")));
+    }
+
+    @Test
+    void createRoomRejectsNonStringRoomCode() throws Exception {
+        assertInvalidReply(request -> {
+            JsonObject payload = new JsonObject();
+            payload.addProperty("roomCode", 123456);
+            return Message.of(MessageType.ROOM_CREATED, request.requestId(), payload);
+        });
+    }
+
+    @Test
+    void createRoomNormalizesRoomCode() throws Exception {
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        try (TcpHostGateway gateway = new TcpHostGateway("127.0.0.1", port)) {
+            CompletableFuture<String> future = createRoomAnsweredWith(gateway,
+                    request -> Message.of(MessageType.ROOM_CREATED, request.requestId(), roomCodePayload("  ab12cd ")),
+                    serverDone);
+            assertEquals("AB12CD", future.get(3, TimeUnit.SECONDS));
+            serverDone.get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void startQuizCompletesOnAnyCorrelatedNonErrorReply() throws Exception {
+        CompletableFuture<Void> serverTask = CompletableFuture.runAsync(() -> {
+            try {
+                acceptClient();
+                Message request = CODEC.decode(serverIn.readLine());
+                assertEquals(MessageType.START_QUIZ, request.type());
+                sendToClient(Message.of(MessageType.PONG, request.requestId(), new JsonObject()));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+
+        try (TcpHostGateway gateway = new TcpHostGateway("127.0.0.1", port)) {
+            assertDoesNotThrow(() -> gateway.startQuiz("AB12CD").get(3, TimeUnit.SECONDS));
+            serverTask.get(2, TimeUnit.SECONDS);
+        }
     }
 }

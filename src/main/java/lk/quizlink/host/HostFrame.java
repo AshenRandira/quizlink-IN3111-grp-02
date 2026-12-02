@@ -1,11 +1,16 @@
 package lk.quizlink.host;
 
-import lk.quizlink.common.model.Question;
+import lk.quizlink.common.model.LeaderboardEntry;
+import lk.quizlink.common.model.Participant;
 import lk.quizlink.common.model.Quiz;
 import lk.quizlink.common.protocol.Message;
 import lk.quizlink.common.protocol.ProtocolConstants;
+import lk.quizlink.discovery.DiscoveryResult;
+import lk.quizlink.discovery.UdpDiscoveryClient;
 import lk.quizlink.multicast.Announcement;
 import lk.quizlink.multicast.AnnouncementSender;
+import lk.quizlink.multicast.MulticastInterfaces;
+import lk.quizlink.multicast.MulticastInterfaces.InterfaceOption;
 import lk.quizlink.storage.QuizRepository;
 
 import javax.swing.BorderFactory;
@@ -15,13 +20,13 @@ import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
+import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
-import javax.swing.JSplitPane;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
@@ -35,39 +40,65 @@ import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
-import java.awt.GridBagConstraints;
-import java.awt.GridBagLayout;
-import java.awt.Insets;
+import java.awt.GridLayout;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
-import java.io.IOException;
+import java.net.InetAddress;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Main administration and dashboard window for the QuizLink host.
  * <p>
- * Integrates quiz authoring and persistence (via {@link QuizRepository}),
- * server communication (via {@link HostGateway}), and multicast room
- * announcements (via {@link AnnouncementSender}).
+ * Integrates quiz authoring and persistence (via {@link QuizRepository}), server communication
+ * (via {@link HostGateway}) and multicast room announcements (via {@link AnnouncementSender}).
+ * <p>
+ * <b>Threading:</b> every Swing component is touched only on the Event Dispatch Thread (EDT).
+ * Network work never runs on the EDT. Gateway calls return futures whose callbacks hop back with
+ * {@link SwingUtilities#invokeLater}. Server events arrive on the gateway's reader thread and
+ * are forwarded the same way. UDP discovery runs on a pooled background thread. Multicast sends
+ * run on a dedicated single thread that also owns the {@link AnnouncementSender}, so the sender
+ * is never used and closed from two threads at once.
+ * <p>
+ * <b>Session state machine:</b> see {@link HostSessionState}. The room code stays visible after
+ * the quiz ends. The room still exists on the server, so the host can read the code out or send
+ * a closing announcement to it. It is replaced when a new room is created and cleared on
+ * disconnect.
  */
 public final class HostFrame extends JFrame {
 
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final int LOG_TOP_N = 5;
+    private static final String NO_ROOM_TEXT = "------";
 
     private final QuizRepository repository;
     private HostGateway gateway;
-    private AnnouncementSender announcementSender;
 
     private QuizDraft currentDraft = new QuizDraft();
     private String currentRoomCode = null;
-    private boolean quizStarted = false;
+    private HostSessionState sessionState = HostSessionState.NO_ROOM;
+    private boolean requestInFlight = false;
+    private String finalResultsShownForRoom = null;
+
+    /** Owns the AnnouncementSender: only this thread creates, uses or closes it. */
+    private final ExecutorService multicastExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "HostFrame-Multicast");
+        t.setDaemon(true);
+        return t;
+    });
+    private AnnouncementSender announcementSender;      // multicastExecutor only
+    private InterfaceOption announcementSenderInterface; // multicastExecutor only
 
     // Connection components
     private final JTextField hostField = new JTextField("localhost", 10);
     private final JTextField portField = new JTextField(String.valueOf(ProtocolConstants.TCP_PORT), 5);
+    private final JButton findServerButton = new JButton("Find server");
     private final JButton connectButton = new JButton("Connect");
     private final JCheckBox offlineDemoCheckBox = new JCheckBox("Offline demo mode");
     private final JLabel statusLabel = new JLabel("Disconnected");
@@ -96,30 +127,54 @@ public final class HostFrame extends JFrame {
 
     // Session components
     private final JButton createRoomButton = new JButton("Create Room");
-    private final JLabel roomCodeLabel = new JLabel("------", SwingConstants.CENTER);
+    private final JLabel roomCodeLabel = new JLabel(NO_ROOM_TEXT, SwingConstants.CENTER);
+    private final JLabel sessionStateLabel = new JLabel("", SwingConstants.CENTER);
     private final JButton startQuizButton = new JButton("Start Quiz");
     private final JButton endQuizButton = new JButton("End Quiz");
 
+    // Live room view
+    private final DefaultListModel<String> rosterModel = new DefaultListModel<>();
+    private final JList<String> rosterList = new JList<>(rosterModel);
+    private final JLabel rosterCountLabel = new JLabel("Participants: 0");
+    private final DefaultTableModel leaderboardModel = new DefaultTableModel(
+            new Object[]{"#", "Name", "Score"}, 0) {
+        @Override
+        public boolean isCellEditable(int row, int column) {
+            return false;
+        }
+    };
+    private final JTable leaderboardTable = new JTable(leaderboardModel);
+
     // Announcement components
+    private final JComboBox<InterfaceOption> interfaceCombo = new JComboBox<>();
     private final JTextField announcementField = new JTextField(18);
     private final JButton sendAnnouncementButton = new JButton("Send Announcement");
 
     // Event log
     private final JTextArea eventLogArea = new JTextArea(10, 24);
 
+    /** Opens the dashboard with default settings (localhost:5000, online mode). */
     public HostFrame() {
+        this(HostLaunchOptions.defaults());
+    }
+
+    public HostFrame(HostLaunchOptions options) {
         super("QuizLink Host Dashboard");
         this.repository = new QuizRepository();
 
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        setMinimumSize(new Dimension(1050, 680));
-        setSize(1120, 720);
+        setMinimumSize(new Dimension(1100, 720));
+        setSize(1180, 780);
         setLocationRelativeTo(null);
+
+        hostField.setText(options.host());
+        portField.setText(String.valueOf(options.port()));
 
         initComponents();
         setupListeners();
         reloadCatalogue();
         updateSessionState();
+        loadInterfacesInBackground();
 
         addWindowListener(new WindowAdapter() {
             @Override
@@ -127,7 +182,19 @@ public final class HostFrame extends JFrame {
                 cleanupResources();
             }
         });
+
+        if (options.offline()) {
+            offlineDemoCheckBox.setSelected(true);
+            hostField.setEnabled(false);
+            portField.setEnabled(false);
+            findServerButton.setEnabled(false);
+            connectOfflineDemo();
+        }
     }
+
+    // =====================================================================================
+    // Layout
+    // =====================================================================================
 
     private void initComponents() {
         setLayout(new BorderLayout(5, 5));
@@ -154,6 +221,9 @@ public final class HostFrame extends JFrame {
         bar.add(hostField);
         bar.add(new JLabel("Port:"));
         bar.add(portField);
+        findServerButton.setToolTipText("Find a QuizLink server on this LAN using UDP discovery (port "
+                + ProtocolConstants.DISCOVERY_PORT + "). Manual entry always works.");
+        bar.add(findServerButton);
         bar.add(connectButton);
         bar.add(offlineDemoCheckBox);
 
@@ -234,20 +304,22 @@ public final class HostFrame extends JFrame {
 
     private JPanel createSessionPanel() {
         JPanel panel = new JPanel(new BorderLayout(6, 6));
-        panel.setPreferredSize(new Dimension(320, 0));
+        panel.setPreferredSize(new Dimension(380, 0));
         panel.setBorder(BorderFactory.createTitledBorder("Session & Events"));
 
         JPanel controls = new JPanel();
         controls.setLayout(new BoxLayout(controls, BoxLayout.Y_AXIS));
 
         // Room Code block
-        JPanel roomCodeBox = new JPanel(new BorderLayout(4, 4));
+        JPanel roomCodeBox = new JPanel(new BorderLayout(2, 2));
         roomCodeBox.setBorder(BorderFactory.createTitledBorder("Active Room Code"));
         roomCodeLabel.setFont(new Font(Font.MONOSPACED, Font.BOLD, 26));
         roomCodeLabel.setForeground(new Color(24, 76, 150));
         roomCodeBox.add(roomCodeLabel, BorderLayout.CENTER);
+        sessionStateLabel.setFont(sessionStateLabel.getFont().deriveFont(Font.ITALIC, 11f));
+        roomCodeBox.add(sessionStateLabel, BorderLayout.SOUTH);
         controls.add(roomCodeBox);
-        controls.add(Box.createVerticalStrut(6));
+        controls.add(Box.createVerticalStrut(4));
 
         // Room and quiz buttons
         JPanel buttonBox = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 4));
@@ -255,15 +327,44 @@ public final class HostFrame extends JFrame {
         buttonBox.add(startQuizButton);
         buttonBox.add(endQuizButton);
         controls.add(buttonBox);
-        controls.add(Box.createVerticalStrut(6));
+        controls.add(Box.createVerticalStrut(4));
+
+        // Live room: participants + leaderboard side by side
+        JPanel liveBox = new JPanel(new GridLayout(1, 2, 6, 0));
+        liveBox.setPreferredSize(new Dimension(360, 150));
+        liveBox.setMaximumSize(new Dimension(Integer.MAX_VALUE, 150));
+
+        JPanel rosterPanel = new JPanel(new BorderLayout(2, 2));
+        rosterPanel.setBorder(BorderFactory.createTitledBorder("Participants"));
+        rosterPanel.add(rosterCountLabel, BorderLayout.NORTH);
+        rosterPanel.add(new JScrollPane(rosterList), BorderLayout.CENTER);
+        liveBox.add(rosterPanel);
+
+        JPanel leaderboardPanel = new JPanel(new BorderLayout(2, 2));
+        leaderboardPanel.setBorder(BorderFactory.createTitledBorder("Leaderboard"));
+        leaderboardTable.getColumnModel().getColumn(0).setPreferredWidth(25);
+        leaderboardTable.getColumnModel().getColumn(1).setPreferredWidth(90);
+        leaderboardTable.getColumnModel().getColumn(2).setPreferredWidth(40);
+        leaderboardPanel.add(new JScrollPane(leaderboardTable), BorderLayout.CENTER);
+        liveBox.add(leaderboardPanel);
+
+        controls.add(liveBox);
+        controls.add(Box.createVerticalStrut(4));
 
         // Multicast announcements
         JPanel announcementBox = new JPanel(new BorderLayout(4, 4));
-        announcementBox.setBorder(BorderFactory.createTitledBorder("LAN Announcement (Multicast)"));
+        announcementBox.setBorder(BorderFactory.createTitledBorder("LAN Announcement (Multicast "
+                + ProtocolConstants.MULTICAST_GROUP + ":" + ProtocolConstants.MULTICAST_PORT + ")"));
+        JPanel interfaceRow = new JPanel(new BorderLayout(4, 4));
+        interfaceRow.add(new JLabel("Interface:"), BorderLayout.WEST);
+        interfaceCombo.setToolTipText("Network adapter used to send announcements. Pick your Wi-Fi/LAN adapter, "
+                + "not a VPN or virtual adapter.");
+        interfaceRow.add(interfaceCombo, BorderLayout.CENTER);
+        announcementBox.add(interfaceRow, BorderLayout.NORTH);
         announcementBox.add(announcementField, BorderLayout.CENTER);
         announcementBox.add(sendAnnouncementButton, BorderLayout.SOUTH);
         controls.add(announcementBox);
-        controls.add(Box.createVerticalStrut(8));
+        controls.add(Box.createVerticalStrut(6));
 
         panel.add(controls, BorderLayout.NORTH);
 
@@ -280,12 +381,17 @@ public final class HostFrame extends JFrame {
         return panel;
     }
 
+    // =====================================================================================
+    // Listeners
+    // =====================================================================================
+
     private void setupListeners() {
         // Connection & Demo mode
         offlineDemoCheckBox.addActionListener(e -> {
             boolean demo = offlineDemoCheckBox.isSelected();
             hostField.setEnabled(!demo);
             portField.setEnabled(!demo);
+            findServerButton.setEnabled(!demo);
             if (demo) {
                 connectOfflineDemo();
             } else if (gateway instanceof MockHostGateway) {
@@ -302,6 +408,8 @@ public final class HostFrame extends JFrame {
                 connectTcpGateway();
             }
         });
+
+        findServerButton.addActionListener(e -> onFindServer());
 
         // Catalogue listeners
         catalogueList.addListSelectionListener(e -> {
@@ -393,14 +501,24 @@ public final class HostFrame extends JFrame {
         endQuizButton.addActionListener(e -> onEndQuiz());
 
         // Announcements
+        interfaceCombo.addActionListener(e -> onInterfaceChanged());
         sendAnnouncementButton.addActionListener(e -> onSendAnnouncement());
+        announcementField.addActionListener(e -> {
+            if (sendAnnouncementButton.isEnabled()) {
+                onSendAnnouncement();
+            }
+        });
     }
+
+    // =====================================================================================
+    // Connection
+    // =====================================================================================
 
     private void connectOfflineDemo() {
         disconnectGateway();
         MockHostGateway mock = new MockHostGateway();
         setGateway(mock, "Offline demo");
-        logEvent("Enabled offline demo mode using MockHostGateway.");
+        logEvent("Enabled offline demo mode using MockHostGateway (simulated, no network).");
     }
 
     private void connectTcpGateway() {
@@ -437,12 +555,54 @@ public final class HostFrame extends JFrame {
         });
     }
 
+    /** Runs one UDP discovery attempt off the EDT and fills the host/port fields if a server answers. */
+    private void onFindServer() {
+        findServerButton.setEnabled(false);
+        logEvent("Searching for a QuizLink server on the LAN (UDP " + ProtocolConstants.DISCOVERY_PORT + ")...");
+        CompletableFuture.supplyAsync(() -> {
+            try {
+                return new UdpDiscoveryClient().discover();
+            } catch (java.io.IOException e) {
+                throw new CompletionException(e);
+            }
+        }).whenComplete((result, error) -> SwingUtilities.invokeLater(() -> {
+            findServerButton.setEnabled(!offlineDemoCheckBox.isSelected());
+            if (error != null) {
+                Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+                logEvent("Discovery failed: " + cause.getMessage() + ". Enter the server IP manually.");
+                JOptionPane.showMessageDialog(this, "Discovery failed: " + cause.getMessage()
+                        + "\nEnter the server IP manually.", "Find server", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            Optional<DiscoveryResult> found = result;
+            if (found.isPresent()) {
+                hostField.setText(found.get().serverIpAddress());
+                portField.setText(String.valueOf(found.get().tcpPort()));
+                logEvent("Found server at " + found.get().serverIpAddress() + ":" + found.get().tcpPort()
+                        + ". Press Connect.");
+            } else {
+                logEvent("No server found, enter IP manually.");
+                JOptionPane.showMessageDialog(this, "No server found, enter IP manually.\n"
+                                + "(Discovery needs the server's UDP discovery service and a LAN that allows broadcast.)",
+                        "Find server", JOptionPane.INFORMATION_MESSAGE);
+            }
+        }));
+    }
+
     private void setGateway(HostGateway newGateway, String statusText) {
         this.gateway = newGateway;
-        this.gateway.setEventListener(this::onServerEvent);
-        this.gateway.setDisconnectListener(() -> SwingUtilities.invokeLater(() -> {
-            logEvent("Disconnected from server.");
-            disconnectGateway();
+        // Events and disconnects are tagged with the gateway they came from, so a late callback
+        // from an old connection can never change the state of a newer one.
+        newGateway.setEventListener(message -> SwingUtilities.invokeLater(() -> {
+            if (gateway == newGateway) {
+                handleServerEvent(message);
+            }
+        }));
+        newGateway.setDisconnectListener(() -> SwingUtilities.invokeLater(() -> {
+            if (gateway == newGateway) {
+                logEvent("Disconnected from server.");
+                disconnectGateway();
+            }
         }));
 
         connectButton.setText("Disconnect");
@@ -461,23 +621,113 @@ public final class HostFrame extends JFrame {
             gateway = null;
         }
 
+        requestInFlight = false;
         currentRoomCode = null;
-        quizStarted = false;
-        roomCodeLabel.setText("------");
+        roomCodeLabel.setText(NO_ROOM_TEXT);
+        clearLiveRoomView();
+        setSessionState(HostSessionState.NO_ROOM);
 
         connectButton.setText("Connect");
         connectButton.setEnabled(true);
         statusLabel.setText("Disconnected");
         statusLabel.setForeground(Color.RED.darker());
-        updateSessionState();
     }
 
-    private void onServerEvent(Message message) {
-        SwingUtilities.invokeLater(() -> {
-            String eventInfo = message.type() + (message.payload() != null ? ": " + message.payload() : "");
-            logEvent("Server Event -> " + eventInfo);
-        });
+    // =====================================================================================
+    // Server events (always on the EDT: see setGateway)
+    // =====================================================================================
+
+    private void handleServerEvent(Message message) {
+        try {
+            switch (message.type()) {
+                case PARTICIPANTS_UPDATED -> onRoster(HostEvents.parseRoster(message));
+                case QUESTION -> onQuestion(HostEvents.parseQuestion(message));
+                case LEADERBOARD, QUIZ_ENDED -> onStandings(HostEvents.parseStandings(message));
+                default -> logEvent("Ignored unexpected server event: " + message.type());
+            }
+        } catch (RuntimeException ex) {
+            logEvent("Ignored malformed " + message.type() + " event: " + ex.getMessage());
+        }
     }
+
+    private boolean isForCurrentRoom(String roomCode, String eventName) {
+        if (currentRoomCode != null && currentRoomCode.equalsIgnoreCase(roomCode)) {
+            return true;
+        }
+        logEvent("Ignored " + eventName + " for room " + roomCode + " (current room: "
+                + (currentRoomCode == null ? "none" : currentRoomCode) + ").");
+        return false;
+    }
+
+    private void onRoster(HostEvents.Roster roster) {
+        if (!isForCurrentRoom(roster.roomCode(), "PARTICIPANTS_UPDATED")) {
+            return;
+        }
+        rosterModel.clear();
+        for (Participant participant : roster.participants()) {
+            rosterModel.addElement(participant.displayName());
+        }
+        rosterCountLabel.setText("Participants: " + roster.participants().size());
+        logEvent("Roster: " + HostEvents.formatRoster(roster.participants()));
+    }
+
+    private void onQuestion(HostEvents.QuestionShown question) {
+        if (!isForCurrentRoom(question.roomCode(), "QUESTION")) {
+            return;
+        }
+        logEvent(HostEvents.formatQuestion(question));
+    }
+
+    private void onStandings(HostEvents.Standings standings) {
+        String eventName = standings.isFinal() ? "QUIZ_ENDED" : "LEADERBOARD";
+        if (!isForCurrentRoom(standings.roomCode(), eventName)) {
+            return;
+        }
+        showLeaderboard(standings.entries());
+        if (!standings.isFinal()) {
+            logEvent("Leaderboard: " + HostEvents.formatTop(standings.entries(), LOG_TOP_N));
+            return;
+        }
+
+        logEvent("Quiz ended. Final leaderboard: " + HostEvents.formatTop(standings.entries(), 10));
+        setSessionState(HostSessionState.ENDED);
+        if (!standings.roomCode().equalsIgnoreCase(finalResultsShownForRoom)) {
+            finalResultsShownForRoom = standings.roomCode();
+            showFinalResultsDialog(standings);
+        }
+    }
+
+    private void showLeaderboard(List<LeaderboardEntry> entries) {
+        leaderboardModel.setRowCount(0);
+        for (LeaderboardEntry entry : entries) {
+            leaderboardModel.addRow(new Object[]{entry.rank(), entry.displayName(), entry.score()});
+        }
+    }
+
+    private void showFinalResultsDialog(HostEvents.Standings standings) {
+        StringBuilder text = new StringBuilder("Final results for room " + standings.roomCode() + ":\n\n");
+        if (standings.entries().isEmpty()) {
+            text.append("(no participants)\n");
+        }
+        for (LeaderboardEntry entry : standings.entries()) {
+            text.append("#").append(entry.rank()).append("  ").append(entry.displayName())
+                    .append("  -  ").append(entry.score()).append(" pts\n");
+        }
+        text.append("\nYou can now create a new room.");
+        // Shown after the current event finishes so the log/table update is painted first.
+        SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, text.toString(),
+                "Quiz Ended", JOptionPane.INFORMATION_MESSAGE));
+    }
+
+    private void clearLiveRoomView() {
+        rosterModel.clear();
+        rosterCountLabel.setText("Participants: 0");
+        leaderboardModel.setRowCount(0);
+    }
+
+    // =====================================================================================
+    // Quiz storage
+    // =====================================================================================
 
     private void saveCurrentQuiz() {
         currentDraft.setTitle(quizTitleField.getText().trim());
@@ -494,8 +744,12 @@ public final class HostFrame extends JFrame {
         }
     }
 
+    // =====================================================================================
+    // Session commands
+    // =====================================================================================
+
     private void onCreateRoom() {
-        if (gateway == null) {
+        if (gateway == null || !sessionState.canCreateRoom()) {
             JOptionPane.showMessageDialog(this, "Connect to a server or enable offline demo mode first.", "Notice", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -511,67 +765,113 @@ public final class HostFrame extends JFrame {
             return;
         }
 
-        createRoomButton.setEnabled(false);
+        HostGateway source = gateway;
+        setRequestInFlight(true);
         logEvent("Requesting room creation for \"" + quiz.title() + "\"...");
 
-        gateway.createRoom(quiz).whenComplete((code, error) -> SwingUtilities.invokeLater(() -> {
-            createRoomButton.setEnabled(true);
+        source.createRoom(quiz).whenComplete((code, error) -> SwingUtilities.invokeLater(() -> {
+            if (gateway != source) {
+                return; // disconnected meanwhile; disconnectGateway() already reset the UI
+            }
+            setRequestInFlight(false);
             if (error != null) {
                 handleGatewayError("Create Room Failed", error);
-            } else {
-                currentRoomCode = code;
-                quizStarted = false;
-                roomCodeLabel.setText(code);
-                logEvent("Room created! Room Code: " + code);
-                updateSessionState();
+                return;
             }
+            currentRoomCode = code;
+            finalResultsShownForRoom = null;
+            roomCodeLabel.setText(code);
+            clearLiveRoomView();
+            setSessionState(HostSessionState.ROOM_CREATED);
+            logEvent("Room created! Room Code: " + code + " (share it with students)");
         }));
     }
 
     private void onStartQuiz() {
-        if (gateway == null || currentRoomCode == null) {
+        if (gateway == null || currentRoomCode == null || !sessionState.canStartQuiz()) {
             return;
         }
+        HostGateway source = gateway;
+        String room = currentRoomCode;
+        setRequestInFlight(true);
+        logEvent("Starting quiz in room " + room + "...");
 
-        startQuizButton.setEnabled(false);
-        logEvent("Starting quiz in room " + currentRoomCode + "...");
-
-        gateway.startQuiz(currentRoomCode).whenComplete((res, error) -> SwingUtilities.invokeLater(() -> {
-            startQuizButton.setEnabled(true);
+        source.startQuiz(room).whenComplete((res, error) -> SwingUtilities.invokeLater(() -> {
+            if (gateway != source) {
+                return;
+            }
+            setRequestInFlight(false);
             if (error != null) {
                 handleGatewayError("Start Quiz Failed", error);
-            } else {
-                quizStarted = true;
-                logEvent("Quiz is now RUNNING in room: " + currentRoomCode);
-                updateSessionState();
+                return;
             }
+            // A fast QUIZ_ENDED could already have moved us to ENDED: never go backwards.
+            if (sessionState == HostSessionState.ROOM_CREATED && room.equals(currentRoomCode)) {
+                setSessionState(HostSessionState.RUNNING);
+            }
+            logEvent("Quiz is now RUNNING in room: " + room);
         }));
     }
 
     private void onEndQuiz() {
-        if (gateway == null || currentRoomCode == null) {
+        if (gateway == null || currentRoomCode == null || !sessionState.canEndQuiz()) {
             return;
         }
+        HostGateway source = gateway;
+        String room = currentRoomCode;
+        setRequestInFlight(true);
+        logEvent("Ending quiz in room " + room + "...");
 
-        endQuizButton.setEnabled(false);
-        logEvent("Ending quiz in room " + currentRoomCode + "...");
-
-        gateway.endQuiz(currentRoomCode).whenComplete((res, error) -> SwingUtilities.invokeLater(() -> {
-            endQuizButton.setEnabled(true);
+        source.endQuiz(room).whenComplete((res, error) -> SwingUtilities.invokeLater(() -> {
+            if (gateway != source) {
+                return;
+            }
+            setRequestInFlight(false);
             if (error != null) {
                 handleGatewayError("End Quiz Failed", error);
-            } else {
-                logEvent("Quiz ended in room: " + currentRoomCode);
-                currentRoomCode = null;
-                quizStarted = false;
-                roomCodeLabel.setText("------");
-                updateSessionState();
+                return;
             }
+            if (room.equals(currentRoomCode)) {
+                setSessionState(HostSessionState.ENDED);
+            }
+            logEvent("End of quiz confirmed for room " + room + ". Waiting for final results (QUIZ_ENDED).");
         }));
     }
 
+    // =====================================================================================
+    // Multicast announcements
+    // =====================================================================================
+
+    /** Enumerates network interfaces off the EDT (it can be slow on Windows), then fills the combo. */
+    private void loadInterfacesInBackground() {
+        interfaceCombo.setEnabled(false);
+        CompletableFuture.supplyAsync(MulticastInterfaces::usableInterfaceOptions, multicastExecutor)
+                .whenComplete((options, error) -> SwingUtilities.invokeLater(() -> {
+                    interfaceCombo.removeAllItems();
+                    if (options != null) {
+                        for (InterfaceOption option : options) {
+                            interfaceCombo.addItem(option);
+                        }
+                    }
+                    // Last resort: let the operating system's routing table pick the adapter.
+                    interfaceCombo.addItem(new InterfaceOption(null, "System default (OS routing)"));
+                    interfaceCombo.setSelectedIndex(0); // usableInterfaceOptions() puts the default first
+                    interfaceCombo.setEnabled(true);
+                }));
+    }
+
+    private void onInterfaceChanged() {
+        InterfaceOption selected = (InterfaceOption) interfaceCombo.getSelectedItem();
+        if (selected == null || !interfaceCombo.isEnabled()) {
+            return;
+        }
+        // Close the old sender; the next announcement lazily creates one bound to the new adapter.
+        multicastExecutor.execute(this::closeAnnouncementSender);
+        logEvent("Multicast interface: " + selected.label());
+    }
+
     private void onSendAnnouncement() {
-        if (currentRoomCode == null) {
+        if (currentRoomCode == null || !sessionState.canAnnounce()) {
             JOptionPane.showMessageDialog(this, "Cannot send announcement without an active room.", "Notice", JOptionPane.INFORMATION_MESSAGE);
             return;
         }
@@ -581,39 +881,102 @@ public final class HostFrame extends JFrame {
             return;
         }
 
+        Announcement announcement;
         try {
-            Announcement announcement = new Announcement(currentRoomCode, text);
-            if (announcementSender == null) {
-                announcementSender = new AnnouncementSender();
-            }
-            announcementSender.send(announcement);
-            logEvent("Multicast Announcement sent: \"" + text + "\"");
-            announcementField.setText("");
+            announcement = new Announcement(currentRoomCode, text);
         } catch (IllegalArgumentException ex) {
             JOptionPane.showMessageDialog(this, ex.getMessage(), "Announcement Validation Error", JOptionPane.WARNING_MESSAGE);
-        } catch (Exception ex) {
-            JOptionPane.showMessageDialog(this, "Failed to send announcement: " + ex.getMessage(), "Network Error", JOptionPane.ERROR_MESSAGE);
-            logEvent("Announcement error: " + ex.getMessage());
+            return;
+        }
+        InterfaceOption option = (InterfaceOption) interfaceCombo.getSelectedItem();
+        String via = option == null ? "System default" : option.label();
+
+        multicastExecutor.execute(() -> {
+            try {
+                senderFor(option).send(announcement);
+                SwingUtilities.invokeLater(() -> {
+                    logEvent("Multicast announcement sent via " + via + " to room "
+                            + announcement.roomCode() + ": \"" + announcement.text() + "\"");
+                    announcementField.setText("");
+                });
+            } catch (Exception ex) {
+                closeAnnouncementSender();
+                SwingUtilities.invokeLater(() -> {
+                    logEvent("Announcement error (via " + via + "): " + ex.getMessage());
+                    JOptionPane.showMessageDialog(this, "Failed to send announcement via " + via + ":\n"
+                            + ex.getMessage(), "Network Error", JOptionPane.ERROR_MESSAGE);
+                });
+            }
+        });
+    }
+
+    /** multicastExecutor only: returns a sender bound to {@code option}, recreating it if needed. */
+    private AnnouncementSender senderFor(InterfaceOption option) throws java.io.IOException {
+        if (announcementSender == null || announcementSender.isClosed() || announcementSenderInterface != option) {
+            closeAnnouncementSender();
+            announcementSender = new AnnouncementSender(
+                    InetAddress.getByName(ProtocolConstants.MULTICAST_GROUP),
+                    ProtocolConstants.MULTICAST_PORT,
+                    option == null ? null : option.networkInterface());
+            announcementSenderInterface = option;
+        }
+        return announcementSender;
+    }
+
+    /** multicastExecutor only. */
+    private void closeAnnouncementSender() {
+        if (announcementSender != null) {
+            try {
+                announcementSender.close();
+            } catch (Exception ignored) {
+            }
+            announcementSender = null;
+            announcementSenderInterface = null;
         }
     }
 
+    // =====================================================================================
+    // State and helpers
+    // =====================================================================================
+
     private void handleGatewayError(String title, Throwable error) {
-        String message = error.getMessage();
-        if (error instanceof java.util.concurrent.CompletionException && error.getCause() != null) {
-            message = error.getCause().getMessage();
+        Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        String message = cause.getMessage();
+        if (cause instanceof HostException hostException) {
+            message = message + " [" + hostException.getCode() + "]";
         }
         logEvent(title + ": " + message);
         JOptionPane.showMessageDialog(this, message, title, JOptionPane.ERROR_MESSAGE);
     }
 
+    private void setSessionState(HostSessionState newState) {
+        if (sessionState != newState) {
+            sessionState = newState;
+        }
+        updateSessionState();
+    }
+
+    private void setRequestInFlight(boolean inFlight) {
+        requestInFlight = inFlight;
+        updateSessionState();
+    }
+
     private void updateSessionState() {
         boolean connected = gateway != null;
-        boolean hasRoom = currentRoomCode != null;
+        boolean idle = !requestInFlight;
 
-        createRoomButton.setEnabled(connected && !hasRoom);
-        startQuizButton.setEnabled(connected && hasRoom && !quizStarted);
-        endQuizButton.setEnabled(connected && hasRoom && quizStarted);
-        sendAnnouncementButton.setEnabled(hasRoom);
+        createRoomButton.setEnabled(connected && idle && sessionState.canCreateRoom());
+        startQuizButton.setEnabled(connected && idle && sessionState.canStartQuiz());
+        endQuizButton.setEnabled(connected && idle && sessionState.canEndQuiz());
+        sendAnnouncementButton.setEnabled(sessionState.canAnnounce());
+
+        String stateText = switch (sessionState) {
+            case NO_ROOM -> connected ? "No room yet: create one" : "Not connected";
+            case ROOM_CREATED -> "Waiting for students: press Start";
+            case RUNNING -> "Quiz running";
+            case ENDED -> "Quiz ended: create a new room when ready";
+        };
+        sessionStateLabel.setText("State: " + sessionState + " (" + stateText + ")");
     }
 
     private void loadQuizIntoEditor(Quiz quiz) {
@@ -665,12 +1028,7 @@ public final class HostFrame extends JFrame {
             }
             gateway = null;
         }
-        if (announcementSender != null) {
-            try {
-                announcementSender.close();
-            } catch (Exception ignored) {
-            }
-            announcementSender = null;
-        }
+        multicastExecutor.execute(this::closeAnnouncementSender);
+        multicastExecutor.shutdown();
     }
 }

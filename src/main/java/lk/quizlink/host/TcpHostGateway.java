@@ -1,6 +1,7 @@
 package lk.quizlink.host;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import lk.quizlink.common.model.Quiz;
 import lk.quizlink.common.protocol.Message;
@@ -17,6 +18,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,6 +44,9 @@ public class TcpHostGateway implements HostGateway {
     private static final Logger LOGGER = Logger.getLogger(TcpHostGateway.class.getName());
     private static final int DEFAULT_CONNECT_TIMEOUT_MS = 3000;
     private static final long DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+
+    /** Error code used when the server sends a correlated reply of the wrong type or shape. */
+    public static final String INVALID_REPLY = "INVALID_REPLY";
 
     private final Socket socket;
     private final BufferedReader reader;
@@ -122,6 +127,15 @@ public class TcpHostGateway implements HostGateway {
         return new TcpHostGateway(host, port);
     }
 
+    /**
+     * Sends {@code CREATE_ROOM} with the full quiz under {@code payload.quiz}.
+     * <p>
+     * The future completes only for a correlated {@code ROOM_CREATED} reply whose payload has a
+     * non-blank string {@code roomCode}; the code is returned trimmed and upper-cased with
+     * {@link Locale#ROOT}. Any other correlated reply fails the future with a
+     * {@link HostException} whose code is {@link #INVALID_REPLY}. A correlated {@code ERROR}
+     * reply fails it with the server's own error code.
+     */
     @Override
     public CompletableFuture<String> createRoom(Quiz quiz) {
         if (quiz == null) {
@@ -131,15 +145,41 @@ public class TcpHostGateway implements HostGateway {
         JsonObject payload = new JsonObject();
         payload.add("quiz", gson.toJsonTree(quiz));
 
-        return sendRequest(MessageType.CREATE_ROOM, payload).thenApply(reply -> {
-            JsonObject replyPayload = reply.payload();
-            if (replyPayload == null || !replyPayload.has("roomCode")) {
-                throw new HostException("INVALID_RESPONSE", "Server reply missing roomCode");
-            }
-            return replyPayload.get("roomCode").getAsString();
-        });
+        return sendRequest(MessageType.CREATE_ROOM, payload).thenApply(TcpHostGateway::roomCodeFrom);
     }
 
+    /**
+     * Validates the correlated reply to {@code CREATE_ROOM} and returns the normalized room code.
+     *
+     * @throws HostException with code {@link #INVALID_REPLY} if the reply is not a usable
+     *                       {@code ROOM_CREATED}
+     */
+    static String roomCodeFrom(Message reply) {
+        if (reply.type() != MessageType.ROOM_CREATED) {
+            throw new HostException(INVALID_REPLY,
+                    "Expected ROOM_CREATED in reply to CREATE_ROOM but the server sent " + reply.type());
+        }
+        JsonObject replyPayload = reply.payload();
+        JsonElement code = replyPayload == null ? null : replyPayload.get("roomCode");
+        if (code == null || !code.isJsonPrimitive() || !code.getAsJsonPrimitive().isString()) {
+            throw new HostException(INVALID_REPLY, "ROOM_CREATED reply has no string roomCode");
+        }
+        String roomCode = code.getAsString().trim();
+        if (roomCode.isEmpty()) {
+            throw new HostException(INVALID_REPLY, "ROOM_CREATED reply has a blank roomCode");
+        }
+        return roomCode.toUpperCase(Locale.ROOT);
+    }
+
+    /**
+     * Sends {@code START_QUIZ} for the room.
+     * <p>
+     * The protocol defines no acknowledgement type for host commands, so this future completes
+     * on <em>any</em> correlated non-{@code ERROR} reply. The convention proposed to the server
+     * team is a {@code PONG} carrying the same {@code requestId}. A correlated {@code ERROR}
+     * (for example {@code FORBIDDEN} or {@code INVALID_ROOM}) fails it with a
+     * {@link HostException}. Questions then arrive as unsolicited {@code QUESTION} events.
+     */
     @Override
     public CompletableFuture<Void> startQuiz(String roomCode) {
         validateRoomCode(roomCode);
@@ -152,6 +192,11 @@ public class TcpHostGateway implements HostGateway {
         });
     }
 
+    /**
+     * Sends {@code END_QUIZ} for the room. Like {@link #startQuiz(String)} it completes on any
+     * correlated non-{@code ERROR} reply. The final standings arrive separately as an
+     * unsolicited {@code QUIZ_ENDED} event (empty {@code requestId}).
+     */
     @Override
     public CompletableFuture<Void> endQuiz(String roomCode) {
         validateRoomCode(roomCode);
