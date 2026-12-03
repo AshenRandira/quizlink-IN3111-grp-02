@@ -32,6 +32,9 @@ The shared `common` foundation is implemented: validated models, the JSON messag
 
 The quiz engine is implemented in `lk.quizlink.quiz`. It processes commands on a worker pool and question timers on a scheduler, and delivers results back to the server through a thread-safe `QuizEventSink` and `CompletableFuture`s. See `docs/QUIZ_ENGINE.md` for the integration contract.
 
-The central NIO server, UDP discovery and authoritative lobby services remain to be implemented by their assigned owners. Integration should use `docs/PROTOCOL.md` as the shared payload contract. In particular, the server must preserve a direct request's `requestId`, send empty `requestId` values for unsolicited events, include `roomCode` on room-scoped events, and send `QuestionView` rather than `Question` to students.
+The central NIO server, UDP discovery and lobby services are implemented and wired together in `QuizLinkServer`, following `docs/PROTOCOL.md` as the shared payload contract:
 
-Before full integration, agree how a host connection is authorized to control its room, how the server obtains quiz definitions, and how quiz workers deliver results back to the Selector thread. Do not treat a message's declared role or participant ID as proof of authority.
+- The host connection that sends `CREATE_ROOM` owns the room. Only that connection may start or end its quiz.
+- The quiz definition arrives in the `CREATE_ROOM` payload and is registered with both the lobby and the quiz engine.
+- Each student connection is bound to the participant ID the lobby assigned. That ID, never a payload value, is passed to the quiz engine.
+- Quiz workers return results through futures and `QuizEventSink`. The server queues the outgoing message and wakes the Selector, so only the Selector thread touches connection buffers.
