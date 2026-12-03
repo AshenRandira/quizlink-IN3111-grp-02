@@ -69,4 +69,24 @@ mvn -Dtest='lk.quizlink.quiz.*Test' test
 mvn compile exec:java -Dexec.mainClass=lk.quizlink.quiz.QuizEngineDemo
 ```
 
-The tests cover scoring, every rejection reason, deadline expiry (with a controllable clock), timer-driven and early closing, 40 participants answering at once, 20 simultaneous duplicate submissions (exactly one accepted), the host ending a quiz early, and timers being cancelled.
+The unit tests cover scoring, every rejection reason, deadline expiry (with a controllable clock), timer-driven and early closing, 40 participants answering at once, 20 simultaneous duplicate submissions (exactly one accepted), the host ending a quiz early, and timers being cancelled.
+
+`QuizEngineServerIntegrationTest` checks the same rules end to end through the production `QuizLinkServer` over real TCP sockets. It covers:
+
+- scoring and shared ranks
+- `QUIZ_NOT_STARTED`, `ALREADY_ANSWERED`, `INVALID_MESSAGE` and late `QUESTION_EXPIRED`
+- early close when everyone has answered, and timer close when someone hasn't
+- no answer key in `QUESTION` events
+- a disconnected student keeping their score without holding up the question
+
+## Two-minute live demonstration
+
+1. Start the server: `mvn compile exec:java -Dexec.mainClass=lk.quizlink.server.ServerApplication`. On macOS, port 5000 is taken by AirPlay Receiver; see the README.
+2. Start the host app, create a quiz with a short time limit (e.g. 10 s), and create a room.
+3. Start two student apps, discover the server, and join with the room code.
+4. Start the quiz. One student answers right away and the other waits, showing the **worker threads** accepting answers.
+5. Let the time run out. The **timer thread** closes the question, and the leaderboard updates with scores and ranks.
+6. On the next question, both students answer quickly. The question closes **early** without waiting for the timer.
+7. Close one student window during a question. The quiz continues, and that student keeps their score in the final results.
+
+If the network is unavailable, `QuizEngineDemo` shows the same engine behaviour without any sockets.

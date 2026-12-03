@@ -6,9 +6,9 @@ A Java desktop quiz platform for computers on the same LAN. A host manages quizz
 
 The shared foundation is in place and the student client is implemented as an incremental feature branch. It provides a Swing join form, UDP server discovery with manual host/port fallback, lobby participant list, question display, answer submission, leaderboard display, leaving a room and returning to the join form after final results. It uses a blocking TCP `Socket` on background threads and the shared JSON message protocol.
 
-The quiz engine (`lk.quizlink.quiz`) is implemented: it runs sessions, timed questions, answer validation, scoring and leaderboards on its own worker and timer threads, ready for the NIO server to call. See [the quiz engine guide](docs/QUIZ_ENGINE.md).
+The quiz engine (`lk.quizlink.quiz`) runs sessions, timed questions, answer validation, scoring and leaderboards on its own worker and timer threads. See [the quiz engine guide](docs/QUIZ_ENGINE.md).
 
-The central NIO server, UDP discovery, lobby management, quiz engine and host features are implemented as separate team modules. The remaining project-level task is wiring their handlers together for one live host-to-student quiz workflow; until then, the applications can be launched and tested independently but do not constitute a complete standalone quiz system.
+The central NIO server, UDP discovery, lobby management, quiz engine and host features are integrated in `QuizLinkServer`: a host can create a room, students can discover the server and join, and a full quiz runs end to end over TCP. `ServerIntegrationTest` and `QuizEngineServerIntegrationTest` exercise this workflow through real sockets.
 
 ## Technology
 
@@ -35,6 +35,8 @@ mvn compile exec:java -Dexec.mainClass=lk.quizlink.server.ServerApplication
 mvn compile exec:java -Dexec.mainClass=lk.quizlink.host.HostApplication
 mvn compile exec:java -Dexec.mainClass=lk.quizlink.student.StudentApplication
 ```
+
+**macOS:** the AirPlay Receiver (Control Center) listens on port 5000, so the server cannot bind it. Either turn off AirPlay Receiver in System Settings → General → AirDrop & Handoff, or start the server on another port (`-Dexec.args="5600 5001"`) and enter that port in the host and student apps.
 
 To demonstrate the quiz engine on its own (simulated students answering concurrently, no network needed):
 
