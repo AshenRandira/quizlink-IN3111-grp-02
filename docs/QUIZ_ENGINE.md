@@ -82,11 +82,10 @@ The unit tests cover scoring, every rejection reason, deadline expiry (with a co
 ## Two-minute live demonstration
 
 1. Start the server: `mvn compile exec:java -Dexec.mainClass=lk.quizlink.server.ServerApplication`. On macOS, port 5000 is taken by AirPlay Receiver; see the README.
-2. Start the host app, create a quiz with a short time limit (e.g. 10 s), and create a room.
+2. Start the host app, connect, select **Member 4 Demo - Quiz Engine** (`data/quizzes/member4-demo.json`) and create a room. Its questions are timed for the demo: Q1 and Q3 allow 20 s, Q2 only 6 s. The answers are TCP, Selector and UDP.
 3. Start two student apps, discover the server, and join with the room code.
-4. Start the quiz. One student answers right away and the other waits, showing the **worker threads** accepting answers.
-5. Let the time run out. The **timer thread** closes the question, and the leaderboard updates with scores and ranks.
-6. On the next question, both students answer quickly. The question closes **early** without waiting for the timer.
-7. Close one student window during a question. The quiz continues, and that student keeps their score in the final results.
+4. Start the quiz. On Q1, both students answer. The **worker threads** accept both answers, and the question closes **early** without waiting for the timer. Equal scores share rank 1.
+5. On Q2, only one student answers. When the 6 s limit runs out, the **timer thread** closes the question and the leaderboard updates.
+6. On Q3, close one student window. The other student answers and the quiz ends. The disconnected student keeps their score in the final results.
 
 If the network is unavailable, `QuizEngineDemo` shows the same engine behaviour without any sockets.
