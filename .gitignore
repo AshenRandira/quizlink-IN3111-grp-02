@@ -13,3 +13,4 @@ Thumbs.db
 data/results/*.json
 data/quizzes/*.json
 !data/quizzes/sample-quiz.json
+!data/quizzes/member4-demo.json
